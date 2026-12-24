@@ -3,7 +3,7 @@
 One user = one business. A user signs up with email + password, confirms the email once via the default Supabase link, then logs in with the password. They create their
 business profile, adds stock, and generates invoices. Customers are saved automatically **by phone
 number** when an invoice is generated. Each invoice produces a **PDF receipt** that is stored in
-Supabase Storage and sent to the customer on **WhatsApp**.
+Supabase Storage for download and manual sharing (e.g. via `wa.me`).
 
 ## Setup
 
@@ -16,7 +16,7 @@ Supabase Storage and sent to the customer on **WhatsApp**.
 2. **Configure**
    ```bash
    cp .env.example .env     # fill in the Supabase values
-   python -m venv .venv && source .venv/bin/activate
+   python -m venv .venv && .\.venv\Scripts\Activate.ps1
    pip install -r requirements.txt
    uvicorn app.main:app --reload
    ```
@@ -40,16 +40,14 @@ POST /invoices
   "customer_phone": "98765 43210",
   "items": [{ "stock_item_id": "<uuid>", "quantity": 2 }],
   "discount": 0,
-  "payment_method": "UPI",
-  "send_whatsapp": true
+  "payment_method": "UPI"
 }
 ```
 
 In one atomic database transaction this: finds-or-creates the customer by phone, checks and deducts
 stock (row-locked, so no overselling), assigns the next invoice number (`INV-00001`) and saves totals.
-Then the API builds the PDF, stores it, and sends it on WhatsApp. WhatsApp failure never fails the sale;
-the result is recorded in `whatsapp_status` / `whatsapp_error` and can be retried with
-`POST /invoices/{id}/send-whatsapp`.
+Then the API builds the PDF and stores it in Supabase Storage so it can be downloaded via
+`GET /invoices/{id}/pdf` (or `receipt_url`) and shared manually over WhatsApp (`wa.me`).
 
 ## Endpoints
 
@@ -57,22 +55,15 @@ the result is recorded in `whatsapp_status` / `whatsapp_error` and can be retrie
 - **User/Business:** `GET|DELETE /users/me`, `POST|GET|PATCH /business`
 - **Stock:** `POST|GET /stock`, `GET|PATCH|DELETE /stock/{id}`, `POST /stock/{id}/adjust`
 - **Customers:** `POST|GET /customers`, `GET /customers/by-phone/{phone}`, `GET|PATCH|DELETE /customers/{id}`, `GET /customers/{id}/invoices`
-- **Invoices:** `POST|GET /invoices`, `GET|PATCH|DELETE /invoices/{id}`, `POST /invoices/{id}/cancel`, `POST /invoices/{id}/send-whatsapp`, `GET /invoices/{id}/pdf`
+- **Invoices:** `POST|GET /invoices`, `GET|PATCH|DELETE /invoices/{id}`, `POST /invoices/{id}/cancel`, `GET /invoices/{id}/pdf`
 
 Cancelling an invoice restores its stock. Only cancelled invoices can be deleted.
 
-## WhatsApp (Meta Cloud API)
+## Receipts
 
-Set `WHATSAPP_ENABLED=true`, `WHATSAPP_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`.
-
-**Important:** WhatsApp only allows free-form messages to customers who messaged you in the last 24 hours.
-A shop messaging a walk-in customer is business-initiated, so you need an **approved template**:
-Category *Utility*, header type *Document*, body with three variables, e.g.
-`Hi {{1}}, thank you for shopping at {{2}}. Your invoice {{3}} is attached.`
-Set its name in `WHATSAPP_TEMPLATE_NAME`. Without a template the app falls back to a plain document message,
-which only delivers inside the 24-hour window.
-
-Receipts are shared through a signed link (valid `SIGNED_URL_TTL_SECONDS`, default 7 days).
+PDF receipts are stored in the private `receipts` bucket and exposed through signed links
+(valid `SIGNED_URL_TTL_SECONDS`, default 7 days) or downloaded directly via `GET /invoices/{id}/pdf`
+for manual sharing (e.g. via `wa.me`).
 
 ## Security notes
 
@@ -88,6 +79,6 @@ app/
   main.py            FastAPI app
   config.py db.py auth.py utils.py schemas.py
   routers/           auth, users (+business), stock, customers, invoices
-  services/          pdf.py, whatsapp.py, receipts.py
+  services/          pdf.py, receipts.py
 supabase/schema.sql  database + functions + RLS + bucket
 ```

@@ -72,10 +72,6 @@ create table if not exists public.invoices (
     total          numeric(12,2) not null default 0,
     notes          text,
     pdf_path       text,                  -- path inside the storage bucket
-    whatsapp_status text not null default 'not_sent'
-                   check (whatsapp_status in ('not_sent','sent','failed')),
-    whatsapp_message_id text,
-    whatsapp_error text,
     created_at     timestamptz not null default now(),
     updated_at     timestamptz not null default now(),
     unique (user_id, invoice_number)

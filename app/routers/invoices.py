@@ -1,3 +1,4 @@
+import logging
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
@@ -8,6 +9,7 @@ from app.schemas import InvoiceCreate, InvoiceListItem, InvoiceOut, InvoiceUpdat
 from app.services import receipts
 from app.utils import friendly_db_error
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/invoices", tags=["Invoices"])
 
 
@@ -39,8 +41,8 @@ def _to_out(row: dict) -> dict:
 
 
 @router.post("", response_model=InvoiceOut, status_code=status.HTTP_201_CREATED,
-             summary="Generate an invoice (auto-saves the customer by phone, deducts stock, stores PDF, sends WhatsApp)")
-async def create_invoice(body: InvoiceCreate, user: CurrentUser = Depends(get_current_user)):
+             summary="Generate an invoice (auto-saves the customer by phone, deducts stock, stores PDF)")
+def create_invoice(body: InvoiceCreate, user: CurrentUser = Depends(get_current_user)):
     business = _business(user.id)
     admin = get_admin_client()
 
@@ -74,21 +76,12 @@ async def create_invoice(body: InvoiceCreate, user: CurrentUser = Depends(get_cu
     invoice_id = res.data
     invoice = _load_invoice(user.id, invoice_id)
 
-    # Receipt: always generate + store; WhatsApp is best-effort and never fails the sale.
+    # Receipt: best-effort generate + store; never fails the sale (GET /invoices/{id}/pdf retries if missing).
     try:
         path = receipts.generate_and_store(user.id, business, invoice["customer"], invoice, invoice["items"])
         invoice["pdf_path"] = path
     except Exception as e:
-        admin.table("invoices").update(
-            {"whatsapp_status": "failed", "whatsapp_error": f"Receipt generation failed: {e}"[:500]}
-        ).eq("id", invoice_id).execute()
-        invoice["whatsapp_status"] = "failed"
-        invoice["whatsapp_error"] = f"Receipt generation failed: {e}"[:500]
-        return _to_out(invoice)
-
-    if body.send_whatsapp:
-        outcome = await receipts.send_via_whatsapp(user.id, business, invoice["customer"], invoice, path)
-        invoice.update(outcome)
+        logger.warning("Receipt generation failed for invoice %s: %s", invoice_id, e)
 
     return _to_out(invoice)
 
@@ -130,21 +123,6 @@ def update_invoice(invoice_id: UUID, body: InvoiceUpdate, user: CurrentUser = De
         raise HTTPException(status.HTTP_409_CONFLICT, "Cancelled invoices cannot be edited")
     get_admin_client().table("invoices").update(data).eq("id", str(invoice_id)).eq("user_id", user.id).execute()
     return _to_out(_load_invoice(user.id, str(invoice_id)))
-
-
-@router.post("/{invoice_id}/send-whatsapp", response_model=InvoiceOut, summary="(Re)send the receipt on WhatsApp")
-async def resend_whatsapp(invoice_id: UUID, user: CurrentUser = Depends(get_current_user)):
-    invoice = _load_invoice(user.id, str(invoice_id))
-    if invoice["status"] == "cancelled":
-        raise HTTPException(status.HTTP_409_CONFLICT, "Cancelled invoices cannot be sent")
-    business = _business(user.id)
-    path = invoice.get("pdf_path")
-    if not path:
-        path = receipts.generate_and_store(user.id, business, invoice["customer"], invoice, invoice["items"])
-    outcome = await receipts.send_via_whatsapp(user.id, business, invoice["customer"], invoice, path)
-    invoice.update(outcome)
-    invoice["pdf_path"] = path
-    return _to_out(invoice)
 
 
 @router.get("/{invoice_id}/pdf", summary="Download the PDF receipt")
