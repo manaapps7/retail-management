@@ -14,6 +14,7 @@ class Settings(BaseSettings):
     default_country_code: str = "91"
     signed_url_ttl_seconds: int = 60 * 60 * 24 * 7
     cors_origins: str = "*"
+    frontend_url: str = "http://localhost:3000"
 
 
 @lru_cache

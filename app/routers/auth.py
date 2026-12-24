@@ -3,15 +3,19 @@
 Flow: sign up with email + password -> click the link in the email (verifies the email)
 -> log in with email + password from then on.
 """
+import logging
+
 from fastapi import APIRouter, Depends, HTTPException, status
 
 from app.auth import CurrentUser, get_current_user
+from app.config import get_settings
 from app.db import get_admin_client, get_auth_client
 from app.schemas import (
     AuthSession, ChangePasswordRequest, EmailRequest, LoginRequest, Message,
     RefreshRequest, SignUpRequest,
 )
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/auth", tags=["Auth"])
 
 
@@ -39,10 +43,34 @@ def signup(body: SignUpRequest):
     """Requires 'Confirm email' ON in Supabase. The user must click the link in the email
     before they can log in."""
     try:
-        get_auth_client().auth.sign_up({"email": body.email, "password": body.password})
+        res = get_auth_client().auth.sign_up({"email": body.email, "password": body.password})
     except Exception as e:
+        err = str(e).lower()
+        if "already registered" in err or "already exists" in err or "user_already_exists" in err:
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                "An account with this email already exists. Please log in.",
+            )
         raise HTTPException(status.HTTP_400_BAD_REQUEST, f"Could not sign up: {e}")
+    if res and res.user and len(res.user.identities or []) == 0:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "An account with this email already exists. Please log in.",
+        )
     return Message(message="Account created. Click the confirmation link sent to your email, then log in.")
+
+
+@router.post("/forgot-password", response_model=Message, summary="Send a password reset email")
+def forgot_password(body: EmailRequest):
+    redirect_to = f"{get_settings().frontend_url.rstrip('/')}/reset-password"
+    try:
+        get_auth_client().auth.reset_password_for_email(
+            body.email,
+            options={"redirect_to": redirect_to},
+        )
+    except Exception as e:
+        logger.warning("Password reset request failed: %s", e)
+    return Message(message="If an account exists, a reset link has been sent.")
 
 
 @router.post("/resend-confirmation", response_model=Message, summary="Resend the confirmation email")

@@ -51,7 +51,7 @@ Then the API builds the PDF and stores it in Supabase Storage so it can be downl
 
 ## Endpoints
 
-- **Auth:** `POST /auth/signup`, `/auth/resend-confirmation`, `/auth/login`, `/auth/refresh`, `/auth/change-password`
+- **Auth:** `POST /auth/signup`, `/auth/resend-confirmation`, `/auth/login`, `/auth/refresh`, `/auth/forgot-password`, `/auth/change-password`
 - **User/Business:** `GET|DELETE /users/me`, `POST|GET|PATCH /business`
 - **Stock:** `POST|GET /stock`, `GET|PATCH|DELETE /stock/{id}`, `POST /stock/{id}/adjust`
 - **Customers:** `POST|GET /customers`, `GET /customers/by-phone/{phone}`, `GET|PATCH|DELETE /customers/{id}`, `GET /customers/{id}/invoices`
