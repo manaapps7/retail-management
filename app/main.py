@@ -10,7 +10,7 @@ app = FastAPI(
     description=(
         "One user = one business. Sign in with an email OTP, add business details and stock, "
         "then generate invoices; customers are saved automatically by phone number and the "
-        "PDF receipt is stored and sent over WhatsApp."
+        "PDF receipt is stored for download."
     ),
 )
 

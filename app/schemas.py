@@ -169,7 +169,6 @@ class InvoiceCreate(_PhoneMixin):
     discount: Decimal = Field(default=Decimal("0"), ge=0)
     payment_method: str | None = None
     notes: str | None = None
-    send_whatsapp: bool = True
 
     @field_validator("customer_phone")
     @classmethod
@@ -207,8 +206,6 @@ class InvoiceOut(BaseModel):
     tax_total: Decimal
     total: Decimal
     notes: str | None = None
-    whatsapp_status: str
-    whatsapp_error: str | None = None
     receipt_url: str | None = Field(default=None, description="Signed URL to the PDF receipt")
     created_at: datetime
     items: list[InvoiceItemOut] = []
@@ -221,5 +218,4 @@ class InvoiceListItem(BaseModel):
     customer_name: str | None = None
     customer_phone: str | None = None
     total: Decimal
-    whatsapp_status: str
     created_at: datetime
