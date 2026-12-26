@@ -34,10 +34,6 @@ def me(user: CurrentUser = Depends(get_current_user)):
 def delete_me(user: CurrentUser = Depends(get_current_user)):
     admin = get_admin_client()
     try:
-        # Receipt PDFs live in storage and are not removed by FK cascades.
-        files = admin.storage.from_("receipts").list(user.id)
-        if files:
-            admin.storage.from_("receipts").remove([f"{user.id}/{f['name']}" for f in files])
         # Deleting the auth user cascades to businesses, stock, customers, invoices.
         admin.auth.admin.delete_user(user.id)
     except Exception as e:
