@@ -48,6 +48,7 @@ class Message(BaseModel):
 # ---------------- Business ----------------
 class BusinessBase(BaseModel):
     name: str = Field(min_length=1, max_length=200)
+    slogan: str | None = Field(default=None, max_length=120)
     owner_name: str | None = None
     phone: str | None = None
     email: EmailStr | None = None
@@ -63,6 +64,7 @@ class BusinessCreate(BusinessBase):
 
 class BusinessUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=200)
+    slogan: str | None = Field(default=None, max_length=120)
     owner_name: str | None = None
     phone: str | None = None
     email: EmailStr | None = None
@@ -86,7 +88,7 @@ class StockBase(BaseModel):
     description: str | None = None
     unit: str = "pcs"
     price: Decimal = Field(ge=0)
-    cost_price: Decimal | None = Field(default=None, ge=0)
+    cost_price: Decimal = Field(ge=0, description="MRP")
     tax_percent: Decimal = Field(default=Decimal("0"), ge=0, le=100)
     quantity: Decimal = Field(default=Decimal("0"), ge=0)
     low_stock_threshold: Decimal = Field(default=Decimal("0"), ge=0)
@@ -107,6 +109,13 @@ class StockUpdate(BaseModel):
     quantity: Decimal | None = Field(default=None, ge=0)
     low_stock_threshold: Decimal | None = Field(default=None, ge=0)
     is_active: bool | None = None
+
+    @field_validator("cost_price")
+    @classmethod
+    def _cost_price_not_null(cls, v: Decimal | None) -> Decimal:
+        if v is None:
+            raise ValueError("cost_price cannot be null")
+        return v
 
 
 class StockAdjust(BaseModel):
@@ -206,7 +215,6 @@ class InvoiceOut(BaseModel):
     tax_total: Decimal
     total: Decimal
     notes: str | None = None
-    receipt_url: str | None = Field(default=None, description="Signed URL to the PDF receipt")
     created_at: datetime
     items: list[InvoiceItemOut] = []
 

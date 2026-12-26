@@ -7,7 +7,7 @@ from app.config import get_settings
 
 @lru_cache
 def get_admin_client() -> Client:
-    """Service-role client: DB + storage. Every query MUST be filtered by user_id."""
+    """Service-role client: DB operations. Every query MUST be filtered by user_id."""
     s = get_settings()
     return create_client(s.supabase_url, s.supabase_service_role_key)
 

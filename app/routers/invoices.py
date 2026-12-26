@@ -1,4 +1,3 @@
-import logging
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
@@ -6,10 +5,8 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from app.auth import CurrentUser, get_current_user
 from app.db import get_admin_client
 from app.schemas import InvoiceCreate, InvoiceListItem, InvoiceOut, InvoiceUpdate
-from app.services import receipts
 from app.utils import friendly_db_error
 
-logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/invoices", tags=["Invoices"])
 
 
@@ -34,16 +31,10 @@ def _business(user_id: str) -> dict:
     return res.data[0]
 
 
-def _to_out(row: dict) -> dict:
-    out = dict(row)
-    out["receipt_url"] = receipts.signed_receipt_url(row.get("pdf_path"))
-    return out
-
-
 @router.post("", response_model=InvoiceOut, status_code=status.HTTP_201_CREATED,
-             summary="Generate an invoice (auto-saves the customer by phone, deducts stock, stores PDF)")
+             summary="Generate an invoice (auto-saves the customer by phone, deducts stock)")
 def create_invoice(body: InvoiceCreate, user: CurrentUser = Depends(get_current_user)):
-    business = _business(user.id)
+    _business(user.id)
     admin = get_admin_client()
 
     # Merge duplicate lines of the same item so stock is checked against the total.
@@ -74,16 +65,7 @@ def create_invoice(body: InvoiceCreate, user: CurrentUser = Depends(get_current_
         raise HTTPException(code, msg)
 
     invoice_id = res.data
-    invoice = _load_invoice(user.id, invoice_id)
-
-    # Receipt: best-effort generate + store; never fails the sale (GET /invoices/{id}/pdf retries if missing).
-    try:
-        path = receipts.generate_and_store(user.id, business, invoice["customer"], invoice, invoice["items"])
-        invoice["pdf_path"] = path
-    except Exception as e:
-        logger.warning("Receipt generation failed for invoice %s: %s", invoice_id, e)
-
-    return _to_out(invoice)
+    return _load_invoice(user.id, invoice_id)
 
 
 @router.get("", response_model=list[InvoiceListItem], summary="List invoices")
@@ -107,9 +89,9 @@ def list_invoices(
     return out
 
 
-@router.get("/{invoice_id}", response_model=InvoiceOut, summary="Get an invoice with items and receipt link")
+@router.get("/{invoice_id}", response_model=InvoiceOut, summary="Get an invoice with items")
 def get_invoice(invoice_id: UUID, user: CurrentUser = Depends(get_current_user)):
-    return _to_out(_load_invoice(user.id, str(invoice_id)))
+    return _load_invoice(user.id, str(invoice_id))
 
 
 @router.patch("/{invoice_id}", response_model=InvoiceOut,
@@ -122,21 +104,7 @@ def update_invoice(invoice_id: UUID, body: InvoiceUpdate, user: CurrentUser = De
     if current["status"] == "cancelled":
         raise HTTPException(status.HTTP_409_CONFLICT, "Cancelled invoices cannot be edited")
     get_admin_client().table("invoices").update(data).eq("id", str(invoice_id)).eq("user_id", user.id).execute()
-    return _to_out(_load_invoice(user.id, str(invoice_id)))
-
-
-@router.get("/{invoice_id}/pdf", summary="Download the PDF receipt")
-def download_pdf(invoice_id: UUID, user: CurrentUser = Depends(get_current_user)):
-    invoice = _load_invoice(user.id, str(invoice_id))
-    business = _business(user.id)
-    path = invoice.get("pdf_path") or receipts.generate_and_store(
-        user.id, business, invoice["customer"], invoice, invoice["items"]
-    )
-    data = get_admin_client().storage.from_(receipts.get_settings().supabase_receipts_bucket).download(path)
-    return Response(
-        content=data, media_type="application/pdf",
-        headers={"Content-Disposition": f'inline; filename="{invoice["invoice_number"]}.pdf"'},
-    )
+    return _load_invoice(user.id, str(invoice_id))
 
 
 @router.post("/{invoice_id}/cancel", response_model=InvoiceOut, summary="Cancel an invoice and restore its stock")
@@ -147,7 +115,7 @@ def cancel_invoice(invoice_id: UUID, user: CurrentUser = Depends(get_current_use
     except Exception as e:
         code, msg = friendly_db_error(e)
         raise HTTPException(code, msg)
-    return _to_out(_load_invoice(user.id, str(invoice_id)))
+    return _load_invoice(user.id, str(invoice_id))
 
 
 @router.delete("/{invoice_id}", status_code=status.HTTP_204_NO_CONTENT,
@@ -157,11 +125,5 @@ def delete_invoice(invoice_id: UUID, user: CurrentUser = Depends(get_current_use
     inv = _load_invoice(user.id, str(invoice_id))
     if inv["status"] != "cancelled":
         raise HTTPException(status.HTTP_409_CONFLICT, "Cancel the invoice first; only cancelled invoices can be deleted")
-    admin = get_admin_client()
-    if inv.get("pdf_path"):
-        try:
-            admin.storage.from_(receipts.get_settings().supabase_receipts_bucket).remove([inv["pdf_path"]])
-        except Exception:
-            pass
-    admin.table("invoices").delete().eq("id", str(invoice_id)).eq("user_id", user.id).execute()
+    get_admin_client().table("invoices").delete().eq("id", str(invoice_id)).eq("user_id", user.id).execute()
     return Response(status_code=status.HTTP_204_NO_CONTENT)

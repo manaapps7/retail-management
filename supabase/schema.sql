@@ -12,6 +12,7 @@ create extension if not exists "pgcrypto";
 create table if not exists public.businesses (
     user_id        uuid primary key references auth.users(id) on delete cascade,
     name           text not null,
+    slogan         text check (char_length(slogan) <= 120),
     owner_name     text,
     phone          text,
     email          text,
@@ -32,7 +33,7 @@ create table if not exists public.stock_items (
     description   text,
     unit          text not null default 'pcs',
     price         numeric(12,2) not null check (price >= 0),
-    cost_price    numeric(12,2) check (cost_price >= 0),
+    cost_price    numeric(12,2) not null check (cost_price >= 0),
     tax_percent   numeric(5,2) not null default 0 check (tax_percent >= 0 and tax_percent <= 100),
     quantity      numeric(12,3) not null default 0 check (quantity >= 0),
     low_stock_threshold numeric(12,3) not null default 0,
@@ -71,7 +72,6 @@ create table if not exists public.invoices (
     tax_total      numeric(12,2) not null default 0,
     total          numeric(12,2) not null default 0,
     notes          text,
-    pdf_path       text,                  -- path inside the storage bucket
     created_at     timestamptz not null default now(),
     updated_at     timestamptz not null default now(),
     unique (user_id, invoice_number)
@@ -283,11 +283,3 @@ create policy "own invoice items" on public.invoice_items  for all using (user_i
 -- Lock the functions down so only the backend (service role) can call them.
 revoke execute on function public.create_invoice(uuid,text,text,jsonb,numeric,text,text) from public, anon, authenticated;
 revoke execute on function public.cancel_invoice(uuid,uuid) from public, anon, authenticated;
-
--- ---------------------------------------------------------------
--- Storage: create a PRIVATE bucket named "receipts" (Dashboard -> Storage,
--- or run the statement below). PDFs are served to customers via signed URLs.
--- ---------------------------------------------------------------
-insert into storage.buckets (id, name, public)
-values ('receipts', 'receipts', false)
-on conflict (id) do nothing;
