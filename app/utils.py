@@ -32,6 +32,33 @@ def normalize_phone(raw: str) -> str:
     return "+" + digits
 
 
+def sanitize_search(raw: str) -> str:
+    """Strip characters that break PostgREST `.or_()` filter syntax."""
+    return raw.replace(",", " ").replace("(", " ").replace(")", " ").strip()
+
+
+def date_bounds_iso(date_from: str | None, date_to: str | None) -> tuple[str | None, str | None]:
+    """Convert YYYY-MM-DD strings into inclusive UTC ISO bounds (+05:30 safe fallback)."""
+    from datetime import date, datetime, time, timedelta, timezone
+
+    tz = timezone(timedelta(hours=5, minutes=30))
+    start_iso = None
+    end_iso = None
+    if date_from:
+        try:
+            d = date.fromisoformat(date_from.strip())
+            start_iso = datetime.combine(d, time.min, tzinfo=tz).astimezone(timezone.utc).isoformat()
+        except ValueError:
+            pass
+    if date_to:
+        try:
+            d = date.fromisoformat(date_to.strip())
+            end_iso = datetime.combine(d + timedelta(days=1), time.min, tzinfo=tz).astimezone(timezone.utc).isoformat()
+        except ValueError:
+            pass
+    return start_iso, end_iso
+
+
 def friendly_db_error(exc: Exception) -> tuple[int, str]:
     """Map errors raised from our SQL functions / constraints to HTTP responses."""
     msg = str(exc)
