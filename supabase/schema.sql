@@ -1,5 +1,6 @@
 -- Retail Management System: Supabase schema
--- Run this in the Supabase SQL editor (once).
+-- Run this in the Supabase SQL editor (once) for a fresh database.
+-- For existing databases, run supabase/migrations/20261227_stock_history_dashboard_filters.sql instead.
 -- Model: one user = one business (1:1). Every row is scoped to the owner's auth.users id.
 
 create extension if not exists "pgcrypto";
@@ -77,6 +78,8 @@ create table if not exists public.invoices (
     unique (user_id, invoice_number)
 );
 create index if not exists invoices_user_idx on public.invoices (user_id, created_at desc);
+create index if not exists invoices_user_status_created_idx on public.invoices (user_id, status, created_at desc);
+create index if not exists invoices_user_payment_idx on public.invoices (user_id, payment_method) where payment_method is not null;
 create index if not exists invoices_customer_idx on public.invoices (customer_id);
 
 create table if not exists public.invoice_items (
@@ -94,6 +97,34 @@ create table if not exists public.invoice_items (
     line_total   numeric(12,2) not null
 );
 create index if not exists invoice_items_invoice_idx on public.invoice_items (invoice_id);
+
+-- Stock movement ledger: tracks initial stock, manual additions/decreases with comments,
+-- and invoice debits/restores (single entry per invoice + stock item).
+create table if not exists public.stock_history (
+    id              uuid primary key default gen_random_uuid(),
+    user_id         uuid not null references auth.users(id) on delete cascade,
+    stock_item_id   uuid references public.stock_items(id) on delete set null,
+    item_name       text not null,         -- snapshot so history survives item deletion
+    unit            text not null default 'pcs',
+    change_type     text not null
+                    check (change_type in ('initial','added','decreased','invoice_debit','invoice_restore')),
+    quantity_change numeric(12,3) not null, -- signed (+ added/restored, - decreased/debited)
+    quantity_before numeric(12,3) not null,
+    quantity_after  numeric(12,3) not null,
+    invoice_id      uuid references public.invoices(id) on delete set null,
+    invoice_number  text,                   -- snapshot so history survives cancelled invoice deletion
+    comment         text,
+    created_at      timestamptz not null default now()
+);
+create index if not exists stock_history_user_created_idx
+    on public.stock_history (user_id, created_at desc);
+create index if not exists stock_history_user_item_idx
+    on public.stock_history (user_id, stock_item_id, created_at desc);
+create index if not exists stock_history_invoice_idx
+    on public.stock_history (invoice_id) where invoice_id is not null;
+create unique index if not exists stock_history_inv_item_type_uq
+    on public.stock_history (invoice_id, stock_item_id, change_type)
+    where invoice_id is not null and stock_item_id is not null;
 
 -- ---------------------------------------------------------------
 -- updated_at trigger
@@ -119,6 +150,7 @@ end $$;
 -- Atomic invoice creation
 --   * upserts customer by phone
 --   * locks stock rows, checks availability, decrements stock
+--   * logs a single stock_history debit entry per (invoice, stock_item)
 --   * allocates the next invoice number
 --   * inserts invoice + items with computed totals
 -- p_items: [{"stock_item_id": "...", "quantity": 2, "unit_price": 10.5 (optional)}]
@@ -139,9 +171,11 @@ declare
     v_invoice_id  uuid := gen_random_uuid();
     v_prefix      text;
     v_no          bigint;
+    v_invoice_no  text;
     v_item        jsonb;
     v_stock       public.stock_items%rowtype;
     v_qty         numeric;
+    v_new_qty     numeric;
     v_price       numeric;
     v_line_sub    numeric;
     v_line_tax    numeric;
@@ -169,9 +203,10 @@ begin
         raise exception 'Business profile not found. Create your business first.' using errcode = 'P0002';
     end if;
 
+    v_invoice_no := v_prefix || '-' || lpad(v_no::text, 5, '0');
+
     insert into public.invoices (id, user_id, customer_id, invoice_number, payment_method, notes)
-    values (v_invoice_id, p_user_id, v_customer_id,
-            v_prefix || '-' || lpad(v_no::text, 5, '0'), p_payment_method, p_notes);
+    values (v_invoice_id, p_user_id, v_customer_id, v_invoice_no, p_payment_method, p_notes);
 
     for v_item in select * from jsonb_array_elements(p_items) loop
         v_qty := (v_item->>'quantity')::numeric;
@@ -197,8 +232,24 @@ begin
         v_price    := coalesce((v_item->>'unit_price')::numeric, v_stock.price);
         v_line_sub := round(v_qty * v_price, 2);
         v_line_tax := round(v_line_sub * v_stock.tax_percent / 100, 2);
+        v_new_qty  := v_stock.quantity - v_qty;
 
-        update public.stock_items set quantity = quantity - v_qty where id = v_stock.id;
+        update public.stock_items set quantity = v_new_qty where id = v_stock.id;
+
+        -- Single consolidated stock_history entry per (invoice, stock_item)
+        insert into public.stock_history
+            (user_id, stock_item_id, item_name, unit, change_type,
+             quantity_change, quantity_before, quantity_after,
+             invoice_id, invoice_number, comment)
+        values
+            (p_user_id, v_stock.id, v_stock.name, v_stock.unit, 'invoice_debit',
+             -v_qty, v_stock.quantity, v_new_qty,
+             v_invoice_id, v_invoice_no, 'Debited by invoice ' || v_invoice_no)
+        on conflict (invoice_id, stock_item_id, change_type)
+            where invoice_id is not null and stock_item_id is not null
+        do update set
+            quantity_change = public.stock_history.quantity_change - v_qty,
+            quantity_after  = excluded.quantity_after;
 
         insert into public.invoice_items
             (invoice_id, user_id, stock_item_id, name, unit, quantity, unit_price,
@@ -225,16 +276,20 @@ begin
 end $$;
 
 -- ---------------------------------------------------------------
--- Cancel an invoice and put the stock back (atomic)
+-- Cancel an invoice and put the stock back (atomic + logs history)
 -- ---------------------------------------------------------------
 create or replace function public.cancel_invoice(p_user_id uuid, p_invoice_id uuid)
 returns void
 language plpgsql
 as $$
 declare
-    v_status text;
+    v_status     text;
+    v_invoice_no text;
+    v_rec        record;
+    v_stock      public.stock_items%rowtype;
+    v_new_qty    numeric;
 begin
-    select status into v_status
+    select status, invoice_number into v_status, v_invoice_no
       from public.invoices
      where id = p_invoice_id and user_id = p_user_id
      for update;
@@ -246,14 +301,325 @@ begin
         return;
     end if;
 
-    update public.stock_items s
-       set quantity = s.quantity + i.quantity
-      from public.invoice_items i
-     where i.invoice_id = p_invoice_id
-       and i.stock_item_id = s.id
-       and s.user_id = p_user_id;
+    for v_rec in
+        select i.stock_item_id, sum(i.quantity) as total_qty
+          from public.invoice_items i
+         where i.invoice_id = p_invoice_id
+           and i.stock_item_id is not null
+         group by i.stock_item_id
+    loop
+        select * into v_stock
+          from public.stock_items
+         where id = v_rec.stock_item_id and user_id = p_user_id
+         for update;
+
+        if found then
+            v_new_qty := v_stock.quantity + v_rec.total_qty;
+            update public.stock_items set quantity = v_new_qty where id = v_stock.id;
+
+            insert into public.stock_history
+                (user_id, stock_item_id, item_name, unit, change_type,
+                 quantity_change, quantity_before, quantity_after,
+                 invoice_id, invoice_number, comment)
+            values
+                (p_user_id, v_stock.id, v_stock.name, v_stock.unit, 'invoice_restore',
+                 v_rec.total_qty, v_stock.quantity, v_new_qty,
+                 p_invoice_id, v_invoice_no, 'Restored from cancelled invoice ' || v_invoice_no)
+            on conflict (invoice_id, stock_item_id, change_type)
+                where invoice_id is not null and stock_item_id is not null
+            do update set
+                quantity_change = public.stock_history.quantity_change + v_rec.total_qty,
+                quantity_after  = excluded.quantity_after;
+        end if;
+    end loop;
 
     update public.invoices set status = 'cancelled' where id = p_invoice_id;
+end $$;
+
+-- ---------------------------------------------------------------
+-- Fast, pre-aggregated dashboard summary (single DB round-trip)
+-- ---------------------------------------------------------------
+create or replace function public.get_dashboard_summary(
+    p_user_id uuid,
+    p_range   text default '7d',
+    p_tz      text default 'Asia/Kolkata'
+) returns jsonb
+language plpgsql
+stable
+as $$
+declare
+    v_tz       text := coalesce(nullif(btrim(p_tz), ''), 'Asia/Kolkata');
+    v_today    date;
+    v_kpis     jsonb;
+    v_chart    jsonb;
+    v_methods  jsonb;
+    v_recent   jsonb;
+    v_low      jsonb;
+begin
+    -- Safely validate timezone string
+    if not exists (select 1 from pg_timezone_names where name = v_tz) then
+        v_tz := 'Asia/Kolkata';
+    end if;
+    v_today := (now() at time zone v_tz)::date;
+
+    with inv_agg as (
+        select
+            count(*)::int as total_invoices,
+            count(*) filter (where status <> 'cancelled')::int as live_count,
+            count(*) filter (where status = 'paid')::int as paid_count,
+            count(*) filter (where status = 'issued')::int as issued_count,
+            count(*) filter (where status = 'cancelled')::int as cancelled_count,
+            coalesce(sum(total) filter (where status <> 'cancelled'), 0) as billed_total,
+            coalesce(sum(total) filter (where status = 'paid'), 0) as paid_total,
+            coalesce(sum(total) filter (where status = 'issued'), 0) as due_total,
+            coalesce(sum(total) filter (
+                where status <> 'cancelled' and (created_at at time zone v_tz)::date = v_today
+            ), 0) as today_billed,
+            count(*) filter (
+                where status <> 'cancelled' and (created_at at time zone v_tz)::date = v_today
+            )::int as today_count
+        from public.invoices
+        where user_id = p_user_id
+    ),
+    cust_agg as (
+        select count(*)::int as customer_count
+        from public.customers
+        where user_id = p_user_id
+    ),
+    stock_agg as (
+        select
+            count(*)::int as stock_count,
+            count(*) filter (where quantity <= 0)::int as out_of_stock_count,
+            count(*) filter (
+                where quantity > 0 and low_stock_threshold > 0 and quantity <= low_stock_threshold
+            )::int as low_stock_count,
+            coalesce(sum(quantity * price), 0) as stock_value
+        from public.stock_items
+        where user_id = p_user_id and is_active
+    )
+    select jsonb_build_object(
+        'total_invoices', i.total_invoices,
+        'live_count', i.live_count,
+        'paid_count', i.paid_count,
+        'issued_count', i.issued_count,
+        'cancelled_count', i.cancelled_count,
+        'billed_total', i.billed_total,
+        'paid_total', i.paid_total,
+        'due_total', i.due_total,
+        'collection_rate', case when i.billed_total > 0 then round((i.paid_total / i.billed_total) * 100)::int else 0 end,
+        'today_billed', i.today_billed,
+        'today_count', i.today_count,
+        'customer_count', c.customer_count,
+        'stock_count', s.stock_count,
+        'out_of_stock_count', s.out_of_stock_count,
+        'low_stock_count', s.low_stock_count,
+        'stock_alert_count', s.out_of_stock_count + s.low_stock_count,
+        'stock_value', s.stock_value
+    ) into v_kpis
+    from inv_agg i cross join cust_agg c cross join stock_agg s;
+
+    if p_range = '6m' then
+        with months as (
+            select (date_trunc('month', v_today) - (interval '1 month' * g))::date as m_start
+            from generate_series(5, 0, -1) as g
+        ),
+        agg as (
+            select
+                date_trunc('month', (created_at at time zone v_tz))::date as m_start,
+                coalesce(sum(total), 0) as billed,
+                coalesce(sum(total) filter (where status = 'paid'), 0) as paid,
+                count(*)::int as cnt
+            from public.invoices
+            where user_id = p_user_id
+              and status <> 'cancelled'
+              and (created_at at time zone v_tz)::date >= (date_trunc('month', v_today) - interval '5 months')::date
+            group by 1
+        )
+        select coalesce(jsonb_agg(
+            jsonb_build_object(
+                'key', to_char(m.m_start, 'YYYY-MM'),
+                'label', to_char(m.m_start, 'Mon'),
+                'title', btrim(to_char(m.m_start, 'FMMonth YYYY')),
+                'billed', coalesce(a.billed, 0),
+                'paid', coalesce(a.paid, 0),
+                'count', coalesce(a.cnt, 0)
+            ) order by m.m_start
+        ), '[]'::jsonb) into v_chart
+        from months m
+        left join agg a on a.m_start = m.m_start;
+    else
+        with days as (
+            select (v_today - g) as d_day
+            from generate_series(6, 0, -1) as g
+        ),
+        agg as (
+            select
+                (created_at at time zone v_tz)::date as d_day,
+                coalesce(sum(total), 0) as billed,
+                coalesce(sum(total) filter (where status = 'paid'), 0) as paid,
+                count(*)::int as cnt
+            from public.invoices
+            where user_id = p_user_id
+              and status <> 'cancelled'
+              and (created_at at time zone v_tz)::date >= v_today - 6
+            group by 1
+        )
+        select coalesce(jsonb_agg(
+            jsonb_build_object(
+                'key', to_char(d.d_day, 'YYYY-MM-DD'),
+                'label', to_char(d.d_day, 'Dy'),
+                'title', to_char(d.d_day, 'DD Mon'),
+                'billed', coalesce(a.billed, 0),
+                'paid', coalesce(a.paid, 0),
+                'count', coalesce(a.cnt, 0)
+            ) order by d.d_day
+        ), '[]'::jsonb) into v_chart
+        from days d
+        left join agg a on a.d_day = d.d_day;
+    end if;
+
+    if exists (
+        select 1 from public.invoices
+        where user_id = p_user_id and status <> 'cancelled'
+          and nullif(btrim(payment_method), '') is not null
+    ) then
+        select coalesce(jsonb_agg(row_to_json(t)), '[]'::jsonb) into v_methods
+        from (
+            select
+                coalesce(nullif(btrim(payment_method), ''), 'Not specified') as method,
+                coalesce(sum(total), 0) as total,
+                count(*)::int as count
+            from public.invoices
+            where user_id = p_user_id and status <> 'cancelled'
+            group by 1
+            order by sum(total) desc
+            limit 6
+        ) t;
+    else
+        v_methods := '[]'::jsonb;
+    end if;
+
+    select coalesce(jsonb_agg(row_to_json(t)), '[]'::jsonb) into v_recent
+    from (
+        select
+            i.id, i.invoice_number, i.status, i.payment_method, i.total, i.created_at,
+            c.name as customer_name, c.phone as customer_phone
+        from public.invoices i
+        left join public.customers c on c.id = i.customer_id
+        where i.user_id = p_user_id
+        order by i.created_at desc
+        limit 5
+    ) t;
+
+    select coalesce(jsonb_agg(row_to_json(t)), '[]'::jsonb) into v_low
+    from (
+        select id, name, sku, unit, quantity, low_stock_threshold
+        from public.stock_items
+        where user_id = p_user_id
+          and is_active
+          and (quantity <= 0 or (low_stock_threshold > 0 and quantity <= low_stock_threshold))
+        order by quantity asc, name asc
+        limit 5
+    ) t;
+
+    return jsonb_build_object(
+        'range', case when p_range = '6m' then '6m' else '7d' end,
+        'kpis', v_kpis,
+        'chart', v_chart,
+        'payment_methods', v_methods,
+        'recent_invoices', v_recent,
+        'low_stock_items', v_low
+    );
+end $$;
+
+-- ---------------------------------------------------------------
+-- Paginated & filterable customers list with invoice statistics
+-- ---------------------------------------------------------------
+create or replace function public.get_customers_page(
+    p_user_id uuid,
+    p_q       text default null,
+    p_filter  text default 'all',
+    p_sort    text default 'recent',
+    p_limit   int default 25,
+    p_offset  int default 0
+) returns jsonb
+language plpgsql
+stable
+as $$
+declare
+    v_q       text := nullif(btrim(p_q), '');
+    v_limit   int  := greatest(1, least(coalesce(p_limit, 25), 200));
+    v_offset  int  := greatest(0, coalesce(p_offset, 0));
+    v_summary jsonb;
+    v_total   int;
+    v_items   jsonb;
+begin
+    with stats as (
+        select
+            c.id, c.name, c.phone, c.email, c.address, c.created_at, c.updated_at,
+            count(i.id) filter (where i.status <> 'cancelled')::int as invoice_count,
+            coalesce(sum(i.total) filter (where i.status <> 'cancelled'), 0) as total_spent,
+            coalesce(sum(i.total) filter (where i.status = 'issued'), 0) as pending_due,
+            max(i.created_at) filter (where i.status <> 'cancelled') as last_invoice_at
+        from public.customers c
+        left join public.invoices i on i.customer_id = c.id and i.user_id = p_user_id
+        where c.user_id = p_user_id
+        group by c.id
+    ),
+    summary_cte as (
+        select jsonb_build_object(
+            'total', count(*)::int,
+            'repeat', count(*) filter (where invoice_count >= 2)::int,
+            'with_email', count(*) filter (where nullif(btrim(email), '') is not null)::int,
+            'no_invoices', count(*) filter (where invoice_count = 0)::int,
+            'total_revenue', coalesce(sum(total_spent), 0)
+        ) as s
+        from stats
+    ),
+    filtered as (
+        select *
+        from stats
+        where (
+            v_q is null
+            or name ilike '%' || v_q || '%'
+            or phone ilike '%' || v_q || '%'
+            or coalesce(email, '') ilike '%' || v_q || '%'
+        )
+        and (
+            coalesce(p_filter, 'all') = 'all'
+            or (p_filter = 'repeat' and invoice_count >= 2)
+            or (p_filter = 'email' and nullif(btrim(email), '') is not null)
+            or (p_filter = 'no_invoices' and invoice_count = 0)
+        )
+    )
+    select
+        (select s from summary_cte),
+        (select count(*)::int from filtered),
+        coalesce((
+            select jsonb_agg(row_to_json(p))
+            from (
+                select id, name, phone, email, address, created_at, updated_at,
+                       invoice_count, total_spent, pending_due, last_invoice_at
+                from filtered
+                order by
+                    case when p_sort = 'name' then lower(name) end asc nulls last,
+                    case when p_sort = 'spent' then total_spent end desc nulls last,
+                    case when p_sort = 'orders' then invoice_count end desc nulls last,
+                    case when coalesce(p_sort, 'recent') = 'recent' then last_invoice_at end desc nulls last,
+                    created_at desc
+                limit v_limit offset v_offset
+            ) p
+        ), '[]'::jsonb)
+    into v_summary, v_total, v_items;
+
+    return jsonb_build_object(
+        'items', v_items,
+        'total', v_total,
+        'limit', v_limit,
+        'offset', v_offset,
+        'has_more', (v_offset + jsonb_array_length(v_items)) < v_total,
+        'summary', v_summary
+    );
 end $$;
 
 -- ---------------------------------------------------------------
@@ -264,18 +630,21 @@ end $$;
 -- ---------------------------------------------------------------
 alter table public.businesses     enable row level security;
 alter table public.stock_items    enable row level security;
+alter table public.stock_history  enable row level security;
 alter table public.customers      enable row level security;
 alter table public.invoices       enable row level security;
 alter table public.invoice_items  enable row level security;
 
 drop policy if exists "own business"      on public.businesses;
 drop policy if exists "own stock"         on public.stock_items;
+drop policy if exists "own stock history" on public.stock_history;
 drop policy if exists "own customers"     on public.customers;
 drop policy if exists "own invoices"      on public.invoices;
 drop policy if exists "own invoice items" on public.invoice_items;
 
 create policy "own business"      on public.businesses     for all using (user_id = auth.uid()) with check (user_id = auth.uid());
 create policy "own stock"         on public.stock_items    for all using (user_id = auth.uid()) with check (user_id = auth.uid());
+create policy "own stock history" on public.stock_history  for all using (user_id = auth.uid()) with check (user_id = auth.uid());
 create policy "own customers"     on public.customers      for all using (user_id = auth.uid()) with check (user_id = auth.uid());
 create policy "own invoices"      on public.invoices       for all using (user_id = auth.uid()) with check (user_id = auth.uid());
 create policy "own invoice items" on public.invoice_items  for all using (user_id = auth.uid()) with check (user_id = auth.uid());
@@ -283,3 +652,10 @@ create policy "own invoice items" on public.invoice_items  for all using (user_i
 -- Lock the functions down so only the backend (service role) can call them.
 revoke execute on function public.create_invoice(uuid,text,text,jsonb,numeric,text,text) from public, anon, authenticated;
 revoke execute on function public.cancel_invoice(uuid,uuid) from public, anon, authenticated;
+revoke execute on function public.get_dashboard_summary(uuid,text,text) from public, anon, authenticated;
+revoke execute on function public.get_customers_page(uuid,text,text,text,int,int) from public, anon, authenticated;
+
+grant execute on function public.create_invoice(uuid,text,text,jsonb,numeric,text,text) to service_role;
+grant execute on function public.cancel_invoice(uuid,uuid) to service_role;
+grant execute on function public.get_dashboard_summary(uuid,text,text) to service_role;
+grant execute on function public.get_customers_page(uuid,text,text,text,int,int) to service_role;

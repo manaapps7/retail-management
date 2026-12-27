@@ -1,11 +1,21 @@
 from datetime import datetime
 from decimal import Decimal
-from typing import Literal
+from typing import Generic, Literal, TypeVar
 from uuid import UUID
 
 from pydantic import BaseModel, EmailStr, Field, field_validator
 
 from app.utils import normalize_phone
+
+T = TypeVar("T")
+
+
+class Page(BaseModel, Generic[T]):
+    items: list[T]
+    total: int
+    limit: int
+    offset: int
+    has_more: bool
 
 
 # ---------------- Auth ----------------
@@ -109,6 +119,7 @@ class StockUpdate(BaseModel):
     quantity: Decimal | None = Field(default=None, ge=0)
     low_stock_threshold: Decimal | None = Field(default=None, ge=0)
     is_active: bool | None = None
+    quantity_comment: str | None = Field(default=None, max_length=300)
 
     @field_validator("cost_price")
     @classmethod
@@ -120,7 +131,7 @@ class StockUpdate(BaseModel):
 
 class StockAdjust(BaseModel):
     delta: Decimal = Field(description="Positive to add stock, negative to remove")
-    reason: str | None = None
+    reason: str | None = Field(default=None, max_length=300)
 
 
 class StockOut(StockBase):
@@ -128,6 +139,32 @@ class StockOut(StockBase):
     is_active: bool
     created_at: datetime
     updated_at: datetime
+
+
+class StockSummary(BaseModel):
+    total: int
+    stock_value: Decimal
+    low_count: int
+    out_count: int
+
+
+class StockPage(Page[StockOut]):
+    summary: StockSummary
+
+
+class StockHistoryOut(BaseModel):
+    id: UUID
+    stock_item_id: UUID | None = None
+    item_name: str
+    unit: str
+    change_type: Literal["initial", "added", "decreased", "invoice_debit", "invoice_restore"]
+    quantity_change: Decimal
+    quantity_before: Decimal
+    quantity_after: Decimal
+    invoice_id: UUID | None = None
+    invoice_number: str | None = None
+    comment: str | None = None
+    created_at: datetime
 
 
 # ---------------- Customers ----------------
@@ -160,6 +197,22 @@ class CustomerOut(BaseModel):
     address: str | None = None
     created_at: datetime
     updated_at: datetime
+    invoice_count: int = 0
+    total_spent: Decimal = Decimal("0")
+    pending_due: Decimal = Decimal("0")
+    last_invoice_at: datetime | None = None
+
+
+class CustomerSummary(BaseModel):
+    total: int
+    repeat: int
+    with_email: int
+    no_invoices: int
+    total_revenue: Decimal
+
+
+class CustomerPage(Page[CustomerOut]):
+    summary: CustomerSummary
 
 
 # ---------------- Invoices ----------------
@@ -189,6 +242,14 @@ class InvoiceUpdate(BaseModel):
     status: Literal["issued", "paid"] | None = None
     payment_method: str | None = None
     notes: str | None = None
+
+    @field_validator("payment_method")
+    @classmethod
+    def _strip_method(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        s = v.strip()
+        return s or None
 
 
 class InvoiceItemOut(BaseModel):
@@ -225,5 +286,75 @@ class InvoiceListItem(BaseModel):
     status: str
     customer_name: str | None = None
     customer_phone: str | None = None
+    payment_method: str | None = None
     total: Decimal
     created_at: datetime
+
+
+class InvoiceSummary(BaseModel):
+    total_count: int
+    live_count: int
+    paid_count: int
+    issued_count: int
+    cancelled_count: int
+    billed_total: Decimal
+    paid_total: Decimal
+    due_total: Decimal
+
+
+class InvoicePage(Page[InvoiceListItem]):
+    summary: InvoiceSummary
+
+
+# ---------------- Dashboard ----------------
+class DashboardKPIs(BaseModel):
+    total_invoices: int
+    live_count: int
+    paid_count: int
+    issued_count: int
+    cancelled_count: int
+    billed_total: Decimal
+    paid_total: Decimal
+    due_total: Decimal
+    collection_rate: int
+    today_billed: Decimal
+    today_count: int
+    customer_count: int
+    stock_count: int
+    out_of_stock_count: int
+    low_stock_count: int
+    stock_alert_count: int
+    stock_value: Decimal
+
+
+class DashboardChartPoint(BaseModel):
+    key: str
+    label: str
+    title: str
+    billed: Decimal
+    paid: Decimal
+    count: int
+
+
+class DashboardPaymentMethod(BaseModel):
+    method: str
+    total: Decimal
+    count: int
+
+
+class DashboardLowStockItem(BaseModel):
+    id: UUID
+    name: str
+    sku: str | None = None
+    unit: str
+    quantity: Decimal
+    low_stock_threshold: Decimal
+
+
+class DashboardOut(BaseModel):
+    range: Literal["7d", "6m"]
+    kpis: DashboardKPIs
+    chart: list[DashboardChartPoint]
+    payment_methods: list[DashboardPaymentMethod]
+    recent_invoices: list[InvoiceListItem]
+    low_stock_items: list[DashboardLowStockItem]
