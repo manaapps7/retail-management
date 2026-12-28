@@ -274,6 +274,7 @@ class InvoiceOut(BaseModel):
     subtotal: Decimal
     discount: Decimal
     tax_total: Decimal
+    round_off: Decimal = Decimal("0")
     total: Decimal
     notes: str | None = None
     created_at: datetime
