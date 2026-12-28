@@ -71,6 +71,7 @@ create table if not exists public.invoices (
     subtotal       numeric(12,2) not null default 0,
     discount       numeric(12,2) not null default 0,
     tax_total      numeric(12,2) not null default 0,
+    round_off      numeric(6,2) not null default 0,
     total          numeric(12,2) not null default 0,
     notes          text,
     created_at     timestamptz not null default now(),
@@ -181,6 +182,8 @@ declare
     v_line_tax    numeric;
     v_subtotal    numeric := 0;
     v_tax_total   numeric := 0;
+    v_raw_total   numeric;
+    v_round_off   numeric;
     v_total       numeric;
 begin
     if p_items is null or jsonb_array_length(p_items) = 0 then
@@ -262,14 +265,18 @@ begin
         v_tax_total := v_tax_total + v_line_tax;
     end loop;
 
-    v_total := v_subtotal + v_tax_total - coalesce(p_discount, 0);
-    if v_total < 0 then
+    v_raw_total := v_subtotal + v_tax_total - coalesce(p_discount, 0);
+    if v_raw_total < 0 then
         raise exception 'Discount cannot exceed the invoice total' using errcode = 'P0001';
     end if;
+    v_total     := round(v_raw_total);
+    v_round_off := round(v_total - v_raw_total, 2);
 
     update public.invoices
        set subtotal = v_subtotal, tax_total = v_tax_total,
-           discount = coalesce(p_discount, 0), total = v_total
+           discount = coalesce(p_discount, 0),
+           round_off = v_round_off,
+           total = v_total
      where id = v_invoice_id;
 
     return v_invoice_id;
