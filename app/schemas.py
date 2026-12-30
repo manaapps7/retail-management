@@ -321,6 +321,14 @@ class DashboardKPIs(BaseModel):
     today_billed: Decimal
     today_count: int
     customer_count: int
+    new_customers_count: int = 0
+    repeat_customers_count: int = 0
+    stock_sold_qty: Decimal = Decimal("0")
+    stock_sold_value: Decimal = Decimal("0")
+    stock_added_qty: Decimal = Decimal("0")
+    stock_added_value: Decimal = Decimal("0")
+    stock_added_entries: int = 0
+    stock_added_items: int = 0
     stock_count: int
     out_of_stock_count: int
     low_stock_count: int
@@ -354,6 +362,8 @@ class DashboardLowStockItem(BaseModel):
 
 class DashboardOut(BaseModel):
     range: Literal["7d", "6m"]
+    period: Literal["today", "yesterday", "last_week", "last_month", "total"] = "total"
+    period_label: str = ""
     kpis: DashboardKPIs
     chart: list[DashboardChartPoint]
     payment_methods: list[DashboardPaymentMethod]

@@ -35,7 +35,7 @@ def _business(user_id: str) -> dict:
 def _invoice_summary(user_id: str) -> InvoiceSummary:
     res = get_admin_client().rpc(
         "get_dashboard_summary",
-        {"p_user_id": user_id, "p_range": "7d", "p_tz": "Asia/Kolkata"},
+        {"p_user_id": user_id, "p_range": "7d", "p_tz": "Asia/Kolkata", "p_period": "total"},
     ).execute()
     k = (res.data or {}).get("kpis") or {}
     return InvoiceSummary(
