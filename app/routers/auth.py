@@ -4,6 +4,7 @@ Flow: sign up with email + password -> click the link in the email (verifies the
 -> log in with email + password from then on.
 """
 import logging
+import re
 
 from fastapi import APIRouter, Depends, HTTPException, status
 
@@ -37,14 +38,38 @@ def _session_out(session, user) -> AuthSession:
     )
 
 
+def _raise_if_email_rate_limited(exc: Exception) -> None:
+    """Convert Supabase email cooldown / rate-limit errors into clear 429 responses."""
+    raw = str(exc)
+    low = raw.lower()
+    m = re.search(r"after\s+(\d+)\s+second", low)
+    if m:
+        secs = m.group(1)
+        raise HTTPException(
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            f"Please wait {secs} seconds before requesting another email.",
+        )
+    if "over_email_send_rate_limit" in low or "rate limit" in low or "too many" in low or "429" in low:
+        raise HTTPException(
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            "Email sending limit reached. Supabase's default email service allows only a few emails per hour — please wait and try again, or connect Custom SMTP in Supabase → Authentication → SMTP Settings.",
+        )
+
+
 @router.post("/signup", response_model=Message, status_code=status.HTTP_201_CREATED,
              summary="Create account with email + password; Supabase emails a confirmation link")
 def signup(body: SignUpRequest):
     """Requires 'Confirm email' ON in Supabase. The user must click the link in the email
     before they can log in."""
+    redirect_to = f"{get_settings().frontend_url.rstrip('/')}/login"
     try:
-        res = get_auth_client().auth.sign_up({"email": body.email, "password": body.password})
+        res = get_auth_client().auth.sign_up({
+            "email": body.email,
+            "password": body.password,
+            "options": {"email_redirect_to": redirect_to},
+        })
     except Exception as e:
+        _raise_if_email_rate_limited(e)
         err = str(e).lower()
         if "already registered" in err or "already exists" in err or "user_already_exists" in err:
             raise HTTPException(
@@ -69,17 +94,25 @@ def forgot_password(body: EmailRequest):
             options={"redirect_to": redirect_to},
         )
     except Exception as e:
-        logger.warning("Password reset request failed: %s", e)
+        logger.warning("Password reset request failed for %s: %s", body.email, e)
+        _raise_if_email_rate_limited(e)
     return Message(message="If an account exists, a reset link has been sent.")
 
 
 @router.post("/resend-confirmation", response_model=Message, summary="Resend the confirmation email")
 def resend_confirmation(body: EmailRequest):
+    redirect_to = f"{get_settings().frontend_url.rstrip('/')}/login"
     try:
-        get_auth_client().auth.resend({"type": "signup", "email": body.email})
+        get_auth_client().auth.resend({
+            "type": "signup",
+            "email": body.email,
+            "options": {"email_redirect_to": redirect_to},
+        })
     except Exception as e:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, f"Could not resend: {e}")
-    return Message(message="If the account exists and is unconfirmed, a new email was sent.")
+        logger.warning("Resend confirmation failed for %s: %s", body.email, e)
+        _raise_if_email_rate_limited(e)
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, f"Could not resend confirmation email: {e}")
+    return Message(message="If the account exists and is unconfirmed, a new confirmation email was sent.")
 
 
 @router.post("/login", response_model=AuthSession, summary="Login with email + password")

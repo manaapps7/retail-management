@@ -1,3 +1,4 @@
+from decimal import Decimal
 from typing import Literal
 from uuid import UUID
 
@@ -47,6 +48,83 @@ def _invoice_summary(user_id: str) -> InvoiceSummary:
         billed_total=k.get("billed_total", 0),
         paid_total=k.get("paid_total", 0),
         due_total=k.get("due_total", 0),
+    )
+
+
+def _filtered_invoice_summary(
+    user_id: str,
+    *,
+    customer_id: UUID | None = None,
+    payment_method: str | None = None,
+    safe_q: str | None = None,
+    cust_ids: list[str] | None = None,
+    start_iso: str | None = None,
+    end_iso: str | None = None,
+) -> InvoiceSummary:
+    if not any([customer_id, payment_method, safe_q, start_iso, end_iso]):
+        return _invoice_summary(user_id)
+
+    admin = get_admin_client()
+    total_count = 0
+    paid_count = 0
+    issued_count = 0
+    cancelled_count = 0
+    billed_total = Decimal("0")
+    paid_total = Decimal("0")
+    due_total = Decimal("0")
+
+    chunk = 1000
+    start = 0
+    while True:
+        sq = admin.table("invoices").select("status, total").eq("user_id", user_id)
+        if customer_id:
+            sq = sq.eq("customer_id", str(customer_id))
+        if payment_method:
+            pm = payment_method.strip()
+            if pm.lower() == "none":
+                sq = sq.is_("payment_method", "null")
+            else:
+                sq = sq.eq("payment_method", pm)
+        if start_iso:
+            sq = sq.gte("created_at", start_iso)
+        if end_iso:
+            sq = sq.lt("created_at", end_iso)
+        if safe_q:
+            if cust_ids:
+                sq = sq.or_(f"invoice_number.ilike.%{safe_q}%,customer_id.in.({','.join(cust_ids)})")
+            else:
+                sq = sq.ilike("invoice_number", f"%{safe_q}%")
+
+        rows = sq.range(start, start + chunk - 1).execute().data or []
+        for r in rows:
+            st = r.get("status")
+            amt = Decimal(str(r.get("total") or 0))
+            total_count += 1
+            if st == "cancelled":
+                cancelled_count += 1
+            elif st == "paid":
+                paid_count += 1
+                paid_total += amt
+                billed_total += amt
+            elif st == "issued":
+                issued_count += 1
+                due_total += amt
+                billed_total += amt
+            else:
+                billed_total += amt
+        if len(rows) < chunk:
+            break
+        start += chunk
+
+    return InvoiceSummary(
+        total_count=total_count,
+        live_count=total_count - cancelled_count,
+        paid_count=paid_count,
+        issued_count=issued_count,
+        cancelled_count=cancelled_count,
+        billed_total=round(billed_total, 2),
+        paid_total=round(paid_total, 2),
+        due_total=round(due_total, 2),
     )
 
 
@@ -120,22 +198,22 @@ def list_invoices(
     if end_iso:
         query = query.lt("created_at", end_iso)
 
-    if q:
-        safe = sanitize_search(q)
-        if safe:
-            cust_res = (
-                admin.table("customers")
-                .select("id")
-                .eq("user_id", user.id)
-                .or_(f"name.ilike.%{safe}%,phone.ilike.%{safe}%")
-                .limit(200)
-                .execute()
-            )
-            cust_ids = [c["id"] for c in (cust_res.data or [])]
-            if cust_ids:
-                query = query.or_(f"invoice_number.ilike.%{safe}%,customer_id.in.({','.join(cust_ids)})")
-            else:
-                query = query.ilike("invoice_number", f"%{safe}%")
+    safe_q = sanitize_search(q) if q else None
+    cust_ids: list[str] = []
+    if safe_q:
+        cust_res = (
+            admin.table("customers")
+            .select("id")
+            .eq("user_id", user.id)
+            .or_(f"name.ilike.%{safe_q}%,phone.ilike.%{safe_q}%")
+            .limit(200)
+            .execute()
+        )
+        cust_ids = [c["id"] for c in (cust_res.data or [])]
+        if cust_ids:
+            query = query.or_(f"invoice_number.ilike.%{safe_q}%,customer_id.in.({','.join(cust_ids)})")
+        else:
+            query = query.ilike("invoice_number", f"%{safe_q}%")
 
     order_map = {
         "newest": ("created_at", True),
@@ -159,7 +237,15 @@ def list_invoices(
         limit=limit,
         offset=offset,
         has_more=(offset + len(out)) < total,
-        summary=_invoice_summary(user.id),
+        summary=_filtered_invoice_summary(
+            user.id,
+            customer_id=customer_id,
+            payment_method=payment_method,
+            safe_q=safe_q,
+            cust_ids=cust_ids,
+            start_iso=start_iso,
+            end_iso=end_iso,
+        ),
     )
 
 
